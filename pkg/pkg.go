@@ -1,303 +1,214 @@
 package pkg
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
+	"maps"
+	"net"
+	"slices"
 	"strings"
 
-	namecom "github.com/namedotcom/go/v4/namecom"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
+)
+
+const (
+	// RecordTTL is the TTL written on every managed record; 300 is the minimum name.com accepts.
+	RecordTTL uint32 = 300
+
+	// apexHost is the name.com alias for the empty host of an apex record.
+	apexHost = "@"
+)
+
+// Record types this updater manages; Type is compared literally, so the config must spell them in upper case.
+const (
+	TypeA     = "A"
+	TypeAAAA  = "AAAA"
+	TypeCNAME = "CNAME"
+	TypeTXT   = "TXT"
 )
 
 var (
-	ErrNoDomains          = errors.New("no domains specified")
-	ErrMissingCredentials = errors.New("missing name dot com credentials")
-	ErrStoreRecord        = errors.New("error in storing record changes")
-
-	logEnvEnv, logEnvEnvSet     = os.LookupEnv("LOG_ENV")
-	logLevelEnv, logLevelEnvSet = os.LookupEnv("LOG_LEVEL")
-
-	domainsEnv, domainsEnvSet               = os.LookupEnv("DOMAINS")
-	nameDotComCredEnv, nameDotComCredEnvSet = os.LookupEnv("NAME_DOT_COM_CONFS")
-
-	nameDotComUsernameEnv, nameDotComUsernameEnvSet = os.LookupEnv("NAME_DOT_COM_USERNAME")
-	nameDotComPasswordEnv, nameDotComPasswordEnvSet = os.LookupEnv("NAME_DOT_COM_PASSWORD")
+	// ErrUnsupportedType reports a configured record whose Type is none of TypeA, TypeAAAA, TypeCNAME and TypeTXT.
+	ErrUnsupportedType = errors.New("unsupported record type")
+	// ErrMissingAnswer reports a CNAME or TXT record configured without the fixed Answer it must hold.
+	ErrMissingAnswer = errors.New("missing answer")
+	// ErrUnexpectedAnswer reports an A or AAAA record configured with an Answer, which the public address would override.
+	ErrUnexpectedAnswer = errors.New("answer not allowed, it is the public address")
+	// ErrNoIPv4 reports an A record to write while the public IPv4 is unknown.
+	ErrNoIPv4 = errors.New("public ipv4 address unavailable")
+	// ErrNoIPv6 reports an AAAA record to write while the public IPv6 is unknown.
+	ErrNoIPv6 = errors.New("public ipv6 address unavailable")
 )
 
-type NameDotComCredentials struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+// Addresses holds the public addresses written into A and AAAA records; a nil address fails only the first record
+// that needs it, wrapping the lookup error kept beside it.
+type Addresses struct {
+	IPv4    net.IP
+	IPv4Err error
+	IPv6    net.IP
+	IPv6Err error
 }
 
-type StringSlice struct {
-	slice []string
-}
-
-func (s *StringSlice) String() string {
-	return strings.Join(s.slice, ",")
-}
-
-func (s *StringSlice) Set(v string) error {
-	s.slice = append(s.slice, v)
+// Validate checks r as read from the domains config: CNAME and TXT need a fixed Answer, A and AAAA must not have one.
+func (r Record) Validate() error {
+	switch r.Type {
+	case TypeA, TypeAAAA:
+		if r.Answer != "" {
+			return fmt.Errorf("%s %q: %w", r.Type, r.Host, ErrUnexpectedAnswer)
+		}
+	case TypeCNAME, TypeTXT:
+		if r.Answer == "" {
+			return fmt.Errorf("%s %q: %w", r.Type, r.Host, ErrMissingAnswer)
+		}
+	default:
+		return fmt.Errorf("%q %q: %w", r.Type, r.Host, ErrUnsupportedType)
+	}
 	return nil
 }
 
-func (s *StringSlice) Slice() []string {
-	return s.slice
-}
-
-type Options struct {
-	logEnv, logLevel *string
-
-	nameDotComConf *NameDotComCredentials
-	domains        *StringSlice
-}
-
-func NewOptions() Options {
-	var logEnv, logLevel, nameDotComUsername, nameDotComPassword string
-
-	var domains StringSlice
-
-	flag.StringVar(&logEnv, "log-env", "development", "logging enviroment type: production, development (default: development)")
-	flag.StringVar(&logLevel, "log-level", "debug", "logging level: info, debug, error, ... (default: debug)")
-
-	flag.Var(&domains, "domain", "a domain to update")
-	flag.StringVar(&nameDotComUsername, "username", "", "name.com username")
-	flag.StringVar(&nameDotComPassword, "password", "", "name.com password")
-
-	return Options{
-		logEnv:   &logEnv,
-		logLevel: &logLevel,
-		nameDotComConf: &NameDotComCredentials{
-			Username: nameDotComUsername,
-			Password: nameDotComPassword,
-		},
-		domains: &domains,
-	}
-}
-
-type Config struct {
-	Log              *zap.Logger
-	domains          []string
-	nameDotComClient *namecom.NameCom
-}
-
-func (o *Options) Read() (Config, error) {
-	flag.Parse()
-
-	var zero Config
-	if logEnvEnvSet {
-		o.logEnv = &logEnvEnv
-	}
-
-	if logLevelEnvSet {
-		o.logLevel = &logLevelEnv
-	}
-
-	logger, err := log(*o.logEnv, *o.logLevel)
+// ListDomains returns the records of each wanted domain found in the account, matching names literally; only wanted's keys are read.
+// Wanted domains missing from the account are left out without error.
+func (a API) ListDomains(ctx context.Context, wanted Domains) (Domains, error) {
+	names, err := a.listDomainNames(ctx)
 	if err != nil {
-		return zero, fmt.Errorf("error logger creation: %w", err)
+		return nil, err
 	}
 
-	if domainsEnvSet {
-		logger.Debug("domains from environment variable", zap.String("domains", domainsEnv))
-		for _, aDomain := range strings.Split(domainsEnv, ",") {
-
-			o.domains.Set(aDomain)
+	toReturn := make(Domains, len(wanted))
+	for _, name := range names {
+		if _, ok := wanted[name]; !ok {
+			continue
 		}
-	}
-
-	domains := o.domains.Slice()
-
-	if len(domains) == 0 {
-		return zero, ErrNoDomains
-	}
-
-	logger.Info("domains to handle", zap.Any("domains", domains))
-
-	if nameDotComCredEnvSet {
-		logger.Debug("credentials from enviroment object")
-		nameDotComConfsStruct := NameDotComCredentials{}
-		if err := json.Unmarshal([]byte(nameDotComCredEnv), &nameDotComConfsStruct); err != nil {
-			return zero, fmt.Errorf("error decoding solver config: %v", err)
+		records, err := a.listRecords(ctx, name)
+		if err != nil {
+			return nil, err
 		}
-		o.nameDotComConf.Username = nameDotComConfsStruct.Username
-		o.nameDotComConf.Password = nameDotComConfsStruct.Password
+		toReturn[name] = records
 	}
-
-	if nameDotComUsernameEnvSet && nameDotComPasswordEnvSet {
-		logger.Debug("credentials from single enviroment variables")
-		o.nameDotComConf.Username = nameDotComUsernameEnv
-		o.nameDotComConf.Password = nameDotComPasswordEnv
-	}
-
-	if o.nameDotComConf.Username == "" || o.nameDotComConf.Password == "" {
-		return zero, ErrMissingCredentials
-	}
-
-	toReturn := Config{
-		Log:              logger,
-		domains:          domains,
-		nameDotComClient: namecom.New(o.nameDotComConf.Username, o.nameDotComConf.Password),
-	}
-	logger.Info("name-dot-com-updater", zap.Strings("domains", toReturn.domains))
-
 	return toReturn, nil
 }
 
-func (e *Config) ListDomains() (map[string][]string, error) {
-	listDomainsRequest := namecom.ListDomainsRequest{}
-	listDomainsResponse, listDomainsResponseErr := e.nameDotComClient.ListDomains(&listDomainsRequest)
-
-	if listDomainsResponseErr != nil {
-		return nil, fmt.Errorf("listing domains in error: %w", listDomainsResponseErr)
+// Reconcile makes every wanted record of the domains found in the account hold its answer and RecordTTL, creating the
+// missing ones. Domains go in name order and the first error stops the run, so records before it stay written.
+func (a API) Reconcile(ctx context.Context, logger *zap.Logger, wanted Domains, addrs Addresses) error {
+	remote, err := a.ListDomains(ctx, wanted)
+	if err != nil {
+		return err
 	}
 
-	toReturn := make(map[string][]string, len(listDomainsResponse.Domains))
-	for _, aDomain := range listDomainsResponse.Domains {
-
-		index := 0
-		for _, aRecord := range e.domains {
-			if strings.HasSuffix(aRecord, aDomain.DomainName) {
-				if toReturn[aDomain.DomainName] == nil {
-
-					toReturn[aDomain.DomainName] = make([]string, len(e.domains))
-				}
-				toReturn[aDomain.DomainName][index] = aRecord
-				index += 1
+	for _, domain := range slices.Sorted(maps.Keys(remote)) {
+		logger.Info("handling", zap.String("domain", domain), zap.Int("records", len(remote[domain])))
+		for _, record := range wanted[domain] {
+			if err := a.reconcileRecord(ctx, logger, remote[domain], record, addrs); err != nil {
+				return err
 			}
 		}
 	}
-
-	return toReturn, nil
+	return nil
 }
 
-type Record struct {
-	Host, DomainName, Fqdn string
-	ID                     int32
+func (a API) reconcileRecord(ctx context.Context, logger *zap.Logger, remote []Record, record Record, addrs Addresses) error {
+	answer, err := answerFor(record, addrs)
+	if err != nil {
+		return fmt.Errorf("%s %q of %q: %w", record.Type, record.Host, record.DomainName, err)
+	}
+
+	existing, found := Find(remote, record)
+	if !found {
+		logger.Info("creating record", zap.Any("record", record), zap.String("answer", answer))
+		return a.CreateRecord(ctx, record, answer)
+	}
+	if existing.TTL == RecordTTL && sameAnswer(existing.Type, existing.Answer, answer) {
+		logger.Info("record unchanged", zap.String("fqdn", existing.Fqdn), zap.String("type", existing.Type))
+		return nil
+	}
+	logger.Info("updating record", zap.Any("record", existing), zap.String("answer", answer))
+	return a.UpdateRecord(ctx, existing, answer)
 }
 
-func (e *Config) ListRecords(aDomain string) ([]Record, error) {
-	ListRecordsRequest := namecom.ListRecordsRequest{
-		DomainName: aDomain,
-	}
-
-	listRecordsResponse, listRecordsErr := e.nameDotComClient.ListRecords(&ListRecordsRequest)
-
-	if listRecordsErr != nil {
-
-		return nil, fmt.Errorf("listing records in error: %w", listRecordsErr)
-	}
-	recordsFromProvider := make([]Record, len(listRecordsResponse.Records))
-	for index, aRecord := range listRecordsResponse.Records {
-		if aRecord.Type == "A" {
-
-			recordsFromProvider[index] = Record{
-				Host:       aRecord.Host,
-				DomainName: aRecord.DomainName,
-				Fqdn:       aRecord.Fqdn,
-				ID:         aRecord.ID,
-			}
+// answerFor returns the public address for A and AAAA records and the configured Answer for the other types.
+func answerFor(record Record, addrs Addresses) (string, error) {
+	switch record.Type {
+	case TypeA:
+		if addrs.IPv4 == nil {
+			return "", errors.Join(ErrNoIPv4, addrs.IPv4Err)
 		}
+		return addrs.IPv4.String(), nil
+	case TypeAAAA:
+		if addrs.IPv6 == nil {
+			return "", errors.Join(ErrNoIPv6, addrs.IPv6Err)
+		}
+		return addrs.IPv6.String(), nil
+	default:
+		return record.Answer, nil
 	}
-
-	return recordsFromProvider, nil
 }
 
-func (e *Config) UpdateRecord(record Record, ipAddr string) error {
-	newRecord := &namecom.Record{
+// sameAnswer compares A and AAAA answers as addresses and CNAME answers as case-insensitive names with or without
+// the trailing dot, so a different spelling of the same value is not rewritten; TXT answers are compared literally.
+func sameAnswer(recordType, current, want string) bool {
+	switch recordType {
+	case TypeA, TypeAAAA:
+		currentIP := net.ParseIP(current)
+		return currentIP != nil && currentIP.Equal(net.ParseIP(want))
+	case TypeCNAME:
+		return strings.EqualFold(strings.TrimSuffix(current, "."), strings.TrimSuffix(want, "."))
+	default:
+		return current == want
+	}
+}
+
+// UpdateRecord rewrites record with answer and RecordTTL; record.ID and record.DomainName must identify an existing record.
+func (a API) UpdateRecord(ctx context.Context, record Record, answer string) error {
+	if err := a.updateRecord(ctx, withAnswer(record, answer)); err != nil {
+		return fmt.Errorf("updating record %+v: %w", record, err)
+	}
+	return nil
+}
+
+// CreateRecord creates record with answer and RecordTTL; record.DomainName must be set because name.com ignores Fqdn on create.
+func (a API) CreateRecord(ctx context.Context, record Record, answer string) error {
+	if err := a.createRecord(ctx, withAnswer(record, answer)); err != nil {
+		return fmt.Errorf("creating record %+v: %w", record, err)
+	}
+	return nil
+}
+
+// withAnswer copies the identifying fields of record and sets answer and RecordTTL.
+func withAnswer(record Record, answer string) Record {
+	return Record{
 		ID:         record.ID,
-		Type:       "A",
+		Type:       record.Type,
 		Host:       record.Host,
 		DomainName: record.DomainName,
 		Fqdn:       record.Fqdn,
-		Answer:     ipAddr,
-		TTL:        300,
+		Answer:     answer,
+		TTL:        RecordTTL,
+		Priority:   record.Priority,
 	}
-	_, err := e.nameDotComClient.UpdateRecord(newRecord)
-	if err != nil {
-		return errors.Join(ErrStoreRecord, fmt.Errorf("updating record %+v in error: %w", record, err))
-	}
-	return nil
 }
 
-func (e *Config) CreateRecord(record Record, ipAddr string) error {
-	newRecord := &namecom.Record{
-		Type:       "A",
-		Host:       record.Host,
-		DomainName: record.DomainName,
-		Fqdn:       record.Fqdn,
-		Answer:     ipAddr,
-		TTL:        300,
+// Find returns the first record in slice with val's Type and Host, treating "" and "@" as the same apex host; a TXT
+// record must also have val's Answer, since one host can hold several. Fqdn is ignored because config records lack it.
+func Find(slice []Record, val Record) (Record, bool) {
+	i := slices.IndexFunc(slice, val.sameName)
+	if i < 0 {
+		return Record{}, false
 	}
-
-	_, err := e.nameDotComClient.CreateRecord(newRecord)
-	if err != nil {
-		return errors.Join(ErrStoreRecord, fmt.Errorf("creating record %+v in error: %w", record, err))
-	}
-	return nil
+	return slice[i], true
 }
 
-func log(env, level string) (*zap.Logger, error) {
-	var encoder zapcore.Encoder
-
-	if strings.EqualFold(env, "production") {
-		config := zap.NewProductionEncoderConfig()
-		encoder = zapcore.NewJSONEncoder(config)
-	} else {
-		config := zap.NewDevelopmentEncoderConfig()
-		encoder = zapcore.NewConsoleEncoder(config)
+func (r Record) sameName(other Record) bool {
+	if r.Type != other.Type || normalizeHost(r.Host) != normalizeHost(other.Host) {
+		return false
 	}
-
-	//writer := bufio.NewWriter(os.Stderr)
-	ws := zapcore.AddSync(os.Stderr)
-
-	logLevel, err := zapcore.ParseLevel(level)
-	if err != nil {
-		return nil, fmt.Errorf("error level string not valid: %w", err)
-	}
-
-	core := zapcore.NewCore(encoder, ws, logLevel)
-	return zap.New(core), nil
+	return r.Type != TypeTXT || r.Answer == other.Answer
 }
 
-func Ipify() (string, error) {
-	resp, err := http.Get("https://api.ipify.org/?format=json")
-
-	if err != nil {
-		return "", err
+func normalizeHost(host string) string {
+	if host == apexHost {
+		return ""
 	}
-
-	defer resp.Body.Close()
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return "", readErr
-	}
-
-	type ipifyS struct {
-		Ip string `json:"ip"`
-	}
-
-	Ipify := ipifyS{}
-	if err := json.Unmarshal(body, &Ipify); err != nil {
-		return "", fmt.Errorf("error decoding solver config: %v", err)
-	}
-
-	return Ipify.Ip, nil
-}
-
-func Find(slice []Record, val string) (Record, bool) {
-	toCompare := val + "."
-	for _, item := range slice {
-		if item.Fqdn == toCompare {
-			return item, true
-		}
-	}
-	return Record{}, false
+	return host
 }
